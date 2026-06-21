@@ -2,9 +2,117 @@
 <html lang="en">
 <head>
     <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>Search TypeAhead</title>
+    <style>
+        body {
+            font-family: system-ui, -apple-system, sans-serif;
+            max-width: 600px;
+            margin: 80px auto;
+            padding: 0 16px;
+        }
+        h1 {
+            font-size: 1.4rem;
+            font-weight: 600;
+        }
+        #search {
+            width: 100%;
+            padding: 12px 14px;
+            font-size: 1rem;
+            border: 1px solid #ccc;
+            border-radius: 8px;
+            box-sizing: border-box;
+        }
+        #suggestions {
+            list-style: none;
+            margin: 4px 0 0;
+            padding: 0;
+            border: 1px solid #eee;
+            border-radius: 8px;
+            overflow: hidden;
+        }
+        #suggestions:empty {
+            display: none;
+        }
+        #suggestions li {
+            padding: 10px 14px;
+            cursor: pointer;
+            display: flex;
+            justify-content: space-between;
+        }
+        #suggestions li:hover {
+            background: #f3f4f6;
+        }
+        #suggestions .score {
+            color: #999;
+            font-size: 0.85rem;
+        }
+    </style>
 </head>
 <body>
+    <h1>Search TypeAhead</h1>
+    <input id="search" type="text" placeholder="Start typing..." autocomplete="off" autofocus>
+    <ul id="suggestions"></ul>
 
+    <script>
+        const DEBOUNCE_MS = 250;
+        const input = document.getElementById("search");
+        const list = document.getElementById("suggestions");
+        let timer = null;
+
+        function render(items) {
+            list.innerHTML = "";
+            if (!Array.isArray(items)) {
+                return;
+            }
+            for (const item of items) {
+                const li = document.createElement("li");
+                const label = document.createElement("span");
+                label.textContent = item.Query;
+                const score = document.createElement("span");
+                score.className = "score";
+                score.textContent = Math.round(item.Score);
+                li.appendChild(label);
+                li.appendChild(score);
+                li.addEventListener("click", () => submitSearch(item.Query));
+                list.appendChild(li);
+            }
+        }
+
+        async function fetchSuggestions(prefix) {
+            try {
+                const res = await fetch("/suggest?q=" + encodeURIComponent(prefix));
+                const data = await res.json();
+                render(data);
+            } catch (err) {
+                render([]);
+            }
+        }
+
+        async function submitSearch(query) {
+            input.value = query;
+            list.innerHTML = "";
+            const body = new URLSearchParams();
+            body.set("q", query);
+            try {
+                await fetch("/search", { method: "POST", body });
+            } catch (err) {}
+        }
+
+        input.addEventListener("input", () => {
+            const prefix = input.value.trim();
+            clearTimeout(timer);
+            timer = setTimeout(() => fetchSuggestions(prefix), DEBOUNCE_MS);
+        });
+
+        input.addEventListener("keydown", (e) => {
+            if (e.key === "Enter") {
+                const query = input.value.trim();
+                if (query) {
+                    submitSearch(query);
+                }
+            }
+        });
+    </script>
 </body>
 </html>
