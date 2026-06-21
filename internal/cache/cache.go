@@ -15,6 +15,7 @@ type Cache interface {
 	GetSuggestions(prefix string) ([]models.Suggestion, error)
 	SetSuggestions(prefix string, suggestions []models.Suggestion, ttl time.Duration) error
 	UpdateScore(prefix string, query string, score float64) error
+	UpdateTrending(query string, score float64) error
 	GetTrending(limit int) ([]models.Suggestion, error)
 	GetMeta(query string) (int, time.Time, error)
 	SetMeta(query string, count int, lastSearched time.Time) error
@@ -54,8 +55,10 @@ func (e *CacheMissError) Error() string {
 	return fmt.Sprintf("cache miss: %s", e.Prefix)
 }
 
+const defaultSuggestionLimit = 10
+
 func (c *RedisCache) GetSuggestions(prefix string) ([]models.Suggestion, error) {
-	return c.getZSetTop("prefix:"+prefix, 10)
+	return c.getZSetTop("prefix:"+prefix, defaultSuggestionLimit)
 }
 
 func (c *RedisCache) SetSuggestions(prefix string, suggestions []models.Suggestion, ttl time.Duration) error {
@@ -99,8 +102,21 @@ func (c *RedisCache) UpdateScore(prefix string, query string, score float64) err
 	return nil
 }
 
+func (c *RedisCache) UpdateTrending(query string, score float64) error {
+	node, err := c.ring.GetNode("trending:all")
+	if err != nil {
+		return err
+	}
+	client := c.clients[node]
+
+	return client.ZAdd(context.Background(), "trending:all", redis.Z{
+		Score:  score,
+		Member: query,
+	}).Err()
+}
+
 func (c *RedisCache) GetTrending(limit int) ([]models.Suggestion, error) {
-	return c.getZSetTop("trending:all", 10)
+	return c.getZSetTop("trending:all", limit)
 }
 
 func (c *RedisCache) getZSetTop(key string, limit int) ([]models.Suggestion, error) {

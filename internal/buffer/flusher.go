@@ -40,7 +40,7 @@ func (f *BatchFlusher) Flush(counts map[string]int) error {
 			}
 		}
 
-		if err := f.cache.UpdateScore("trending:all", query, score); err != nil {
+		if err := f.cache.UpdateTrending(query, score); err != nil {
 			return err
 		}
 	}
