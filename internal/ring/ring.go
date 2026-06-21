@@ -10,11 +10,11 @@ import (
 
 type Ring interface {
 	GetNode(key string) (string, error)
-	AddNode(Address string, VirtualNodes int) error
+	AddNode(address string, virtualNodes int)
 }
 
 type HashRing struct {
-	mu     sync.Mutex
+	mu     sync.RWMutex
 	nodes  []uint32
 	lookup map[uint32]string
 }
@@ -42,13 +42,11 @@ func (r *HashRing) AddNode(address string, VirtualNodes int) {
 }
 
 func (r *HashRing) GetNode(key string) (string, error) {
-	r.mu.Lock()
-	defer r.mu.Unlock()
+	r.mu.RLock()
+	defer r.mu.RUnlock()
 
-	for i := 0; i < len(r.nodes); i++ {
-		if len(r.nodes) == 0 {
-			return "", errors.New("hash ring is empty")
-		}
+	if len(r.nodes) == 0 {
+		return "", errors.New("hash ring is empty")
 	}
 
 	h := fnv.New32a()
