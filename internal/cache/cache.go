@@ -3,6 +3,7 @@ package cache
 import (
 	"context"
 	"fmt"
+	"strconv"
 	"time"
 	"typeahead/internal/models"
 	"typeahead/internal/ring"
@@ -14,6 +15,9 @@ type Cache interface {
 	GetSuggestions(prefix string) ([]models.Suggestion, error)
 	SetSuggestions(prefix string, suggestions []models.Suggestion, ttl time.Duration) error
 	UpdateScore(prefix string, query string, score float64) error
+	GetTrending(limit int) ([]models.Suggestion, error)
+	GetMeta(query string) (int, time.Time, error)
+	SetMeta(query string, count int, lastSearched time.Time) error
 	Delete(prefix string) error
 }
 
@@ -51,40 +55,7 @@ func (e *CacheMissError) Error() string {
 }
 
 func (c *RedisCache) GetSuggestions(prefix string) ([]models.Suggestion, error) {
-
-	node, err := c.ring.GetNode(prefix)
-	if err != nil {
-		return nil, err
-	}
-
-	client := c.clients[node]
-	ZRangeResults, err := client.ZRangeArgsWithScores(context.Background(), redis.ZRangeArgs{
-		Key:     "prefix:" + prefix,
-		Start:   "+inf",
-		Stop:    "-inf",
-		ByScore: true,
-		Rev:     true,
-		Count:   10,
-		Offset:  0,
-	}).Result()
-
-	if err != nil {
-		return nil, err
-	}
-
-	if len(ZRangeResults) == 0 {
-		return nil, &CacheMissError{Prefix: prefix}
-	}
-
-	SuggestionResults := make([]models.Suggestion, len(ZRangeResults))
-	for i, j := range ZRangeResults {
-		SuggestionResults[i] = models.Suggestion{
-			Query: j.Member.(string),
-			Score: j.Score,
-		}
-	}
-
-	return SuggestionResults, nil
+	return c.getZSetTop("prefix:"+prefix, 10)
 }
 
 func (c *RedisCache) SetSuggestions(prefix string, suggestions []models.Suggestion, ttl time.Duration) error {
@@ -122,6 +93,91 @@ func (c *RedisCache) UpdateScore(prefix string, query string, score float64) err
 		Score:  score,
 		Member: query,
 	}).Err(); err != nil {
+		return err
+	}
+
+	return nil
+}
+
+func (c *RedisCache) GetTrending(limit int) ([]models.Suggestion, error) {
+	return c.getZSetTop("trending:all", 10)
+}
+
+func (c *RedisCache) getZSetTop(key string, limit int) ([]models.Suggestion, error) {
+	node, err := c.ring.GetNode(key)
+	if err != nil {
+		return nil, err
+	}
+
+	client := c.clients[node]
+	ZRangeResults, err := client.ZRangeArgsWithScores(context.Background(), redis.ZRangeArgs{
+		Key:     key,
+		Start:   "+inf",
+		Stop:    "-inf",
+		ByScore: true,
+		Rev:     true,
+		Count:   int64(limit),
+		Offset:  0,
+	}).Result()
+
+	if err != nil {
+		return nil, err
+	}
+
+	if len(ZRangeResults) == 0 {
+		return nil, &CacheMissError{Prefix: key}
+	}
+
+	SuggestionResults := make([]models.Suggestion, len(ZRangeResults))
+	for i, j := range ZRangeResults {
+		SuggestionResults[i] = models.Suggestion{
+			Query: j.Member.(string),
+			Score: j.Score,
+		}
+	}
+
+	return SuggestionResults, nil
+}
+
+func (c *RedisCache) GetMeta(query string) (int, time.Time, error) {
+	node, err := c.ring.GetNode(query)
+	if err != nil {
+		return 0, time.Time{}, err
+	}
+
+	client := c.clients[node]
+	result, err := client.HGetAll(context.Background(), "meta:"+query).Result()
+	if err != nil {
+		return 0, time.Time{}, err
+	}
+	if len(result) == 0 {
+		return 0, time.Now(), nil
+	}
+	resultCount, err := strconv.Atoi(result["count"])
+	if err != nil {
+		return 0, time.Time{}, err
+	}
+
+	lastSearched, err := strconv.ParseInt(result["last_searched"], 10, 64)
+	if err != nil {
+		return 0, time.Time{}, err
+	}
+	lastSearchedTime := time.Unix(lastSearched, 0)
+
+	return resultCount, lastSearchedTime, nil
+}
+
+func (c *RedisCache) SetMeta(query string, count int, lastSearched time.Time) error {
+	node, err := c.ring.GetNode(query)
+	if err != nil {
+		return err
+	}
+
+	client := c.clients[node]
+	if err := client.HSet(context.Background(), "meta:"+query,
+		"count", strconv.Itoa(count),
+		"last_searched", strconv.FormatInt(lastSearched.Unix(), 10),
+	).Err(); err != nil {
 		return err
 	}
 

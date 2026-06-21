@@ -32,9 +32,6 @@ type Config struct {
 
 	//Frontend configuration
 	DebounceMS int
-
-	//Database Configuration
-	DBURL string
 }
 
 func getEnv(key, fallback string) string {
