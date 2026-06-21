@@ -34,6 +34,22 @@ type Config struct {
 	DebounceMS int
 }
 
+func Load() *Config {
+	return &Config{
+		RedisNodes:         getEnvSlice("REDIS_NODES", []string{"localhost:6379", "localhost:6380", "localhost:6381"}),
+		RedisPoolSize:      getEnvInt("REDIS_POOL_SIZE", 10),
+		VirtualNodes:       getEnvInt("VIRTUAL_NODES", 150),
+		ServerADDR:         getEnv("SERVER_ADDR", ":8080"),
+		RequestTimeout:     getEnvDuration("REQUEST_TIMEOUT", 2*time.Second),
+		BatchFlushSize:     getEnvInt("BATCH_FLUSH_SIZE", 500),
+		BatchFlushInterval: getEnvDuration("BATCH_FLUSH_INTERVAL", 10*time.Second),
+		CacheTTL:           getEnvDuration("CACHE_TTL", 24*time.Hour),
+		RankingMode:        getEnv("RANKING_MODE", "basic"),
+		DecayLambda:        getEnvFloat("DECAY_LAMBDA", 0.01),
+		DebounceMS:         getEnvInt("DEBOUNCE_MS", 250),
+	}
+}
+
 func getEnv(key, fallback string) string {
 	value := os.Getenv(key)
 	if value == "" {
