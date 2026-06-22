@@ -4,58 +4,53 @@
 
 ## 1. System Overview
 
-This system provides real-time search suggestions as a user types, backed by a distributed cache layer and a PostgreSQL primary store. The core design priorities are low-latency reads, write reduction via batching, and cache distribution via consistent hashing.
+This system provides real-time search suggestions as a user types. The running system is backed entirely by a distributed Redis cluster — Redis is the **primary store**, not a cache in front of a database. There is no PostgreSQL at runtime. The core design priorities are low-latency reads, write reduction via batching, and even key distribution via consistent hashing.
+
+PostgreSQL is not part of the running system. A relational dataset, a CSV export, or a Wikipedia pageview dump may be used **once**, by the loader, to seed Redis. After that initial seed, `/suggest` and `/search` touch Redis only.
 
 ---
 
 ## 2. Component Diagram
 
 ```
-Browser (HTMX)
+Browser (vanilla JS, setTimeout debounce)
       │
       │  GET /suggest?q=<prefix>   POST /search
       ▼
 ┌─────────────────────────────────────────┐
 │              Go HTTP Server              │
-│                                         │
-│  ┌─────────────┐   ┌─────────────────┐  │
-│  │  Suggestion  │   │  Search Submit  │  │
-│  │   Handler   │   │    Handler      │  │
-│  └──────┬──────┘   └────────┬────────┘  │
-│         │                   │           │
-│         │            ┌──────▼────────┐  │
-│         │            │ Batch Buffer  │  │
-│         │            │ (sync.Mutex)  │  │
-│         │            └──────┬────────┘  │
-│         │                   │           │
-│         │            ┌──────▼────────┐  │
-│         │            │   Goroutine   │  │
-│         │            │    Ticker     │  │
-│         │            └──────┬────────┘  │
-└─────────┼───────────────────┼───────────┘
+│                                          │
+│  ┌─────────────┐   ┌─────────────────┐   │
+│  │  Suggestion │   │  Search Submit  │   │
+│  │   Handler   │   │    Handler      │   │
+│  └──────┬──────┘   └────────┬────────┘   │
+│         │                   │            │
+│         │            ┌──────▼────────┐   │
+│         │            │ Batch Buffer  │   │
+│         │            │ (sync.Mutex)  │   │
+│         │            └──────┬────────┘   │
+│         │                   │            │
+│         │            ┌──────▼────────┐   │
+│         │            │   Flush Loop  │   │
+│         │            │ (ticker+size) │   │
+│         │            └──────┬────────┘   │
+└─────────┼───────────────────┼────────────┘
           │                   │
-          ▼                   │
-┌──────────────────┐          │
-│  Consistent Hash │          │
-│      Ring        │          │
-│  (FNV-1a, array) │          │
+          ▼                   ▼
+┌──────────────────┐   read-modify-write
+│  Consistent Hash │   meta:<query> hash
+│      Ring        │   + ZADD fan-out to
+│  (FNV-1a, array) │   prefix ZSETs + trending
 └────────┬─────────┘          │
          │                    │
-    ┌────▼─────┐              │
-    │  Redis   │◄─────────────┘
-    │ Cluster  │   ZADD (fan-out)
-    │          │
-    │ :6379    │
-    │ :6380    │
-    │ :6381    │
-    └────┬─────┘
-         │ cache miss
-         ▼
-┌─────────────────┐
-│   PostgreSQL    │
-│  (single node)  │
-└─────────────────┘
+    ┌────▼────────────────────▼────┐
+    │          Redis Cluster        │
+    │   (primary store, AOF)        │
+    │   :6379   :6380   :6381        │
+    └───────────────────────────────┘
 ```
+
+There is no second tier below Redis. A genuine miss returns an empty result, not a database lookup.
 
 ---
 
@@ -73,10 +68,10 @@ Debounce (250ms) — frontend suppresses calls until user pauses
 GET /suggest?q=<prefix>
       │
       ▼
-Hash prefix using FNV-1a
-      │
+Empty prefix? ── yes ──► ZREVRANGEBYSCORE trending:all LIMIT 0 10
+      │ no
       ▼
-Consistent hash ring → identify responsible Redis node
+Hash prefix using FNV-1a → consistent hash ring → responsible Redis node
       │
       ▼
 ZREVRANGEBYSCORE prefix:<prefix> LIMIT 0 10
@@ -85,19 +80,10 @@ ZREVRANGEBYSCORE prefix:<prefix> LIMIT 0 10
   HIT   MISS
    │      │
    │      ▼
-   │   Query PostgreSQL:
-   │   SELECT query, score FROM queries
-   │   WHERE query LIKE '<prefix>%'
-   │   ORDER BY score DESC LIMIT 10
-   │      │
-   │      ▼
-   │   Write result back to Redis (cache-aside)
-   │   SET TTL = 24 hours
-   │      │
-   └──────┘
-      │
-      ▼
-Return top 10 suggestions to browser
+   │   Return empty list (no second store to fall back to)
+   │
+   ▼
+Return top suggestions to browser
 ```
 
 ### 3.2 Search Submission Flow
@@ -106,43 +92,38 @@ Return top 10 suggestions to browser
 User submits search query
       │
       ▼
-POST /search
+POST /search  (form field q)
       │
       ▼
 Write to in-memory batch buffer
-buffer.counts[query]++   ← O(1), non-blocking
+buffer.current[query]++   ← O(1), non-blocking
       │
       ▼
 Return { "message": "Searched" } immediately
       │
-      (async, separate goroutine)
+      (async, flush loop)
       │
       ▼
-Goroutine ticker fires when:
-  - buffer size >= BATCH_FLUSH_SIZE (500 items), OR
+Flush fires when:
+  - distinct queries >= BATCH_FLUSH_SIZE (500), OR
   - BATCH_FLUSH_INTERVAL (10s) elapsed
 whichever comes first
       │
       ▼
-Atomic buffer swap:
-  lock → copy buffer → clear buffer → unlock
-  (lock held for microseconds only)
+Atomic buffer swap: lock → take map → install empty map → unlock
       │
       ▼
-For each unique query in copied buffer:
+For each unique query in the swapped buffer:
       │
-      ├── Fan-out ZADDs to Redis:
-      │   For each prefix of query:
-      │     hash prefix → find Redis node
-      │     ZADD prefix:<prefix> <new_score> <query>
-      │
-      └── Upsert to PostgreSQL:
-          INSERT INTO queries (query, count)
-          VALUES ($1, $2)
-          ON CONFLICT (query)
-          DO UPDATE SET count = queries.count + EXCLUDED.count
-          (wrapped in single transaction)
+      ├── existingCount, lastSearched = GetMeta(meta:<query>)
+      ├── newCount = existingCount + delta
+      ├── score = ranker.Score(query, newCount, lastSearched)   ← old timestamp
+      ├── SetMeta(meta:<query>, newCount, time.Now())            ← new timestamp
+      ├── for each prefix of query: ZADD prefix:<prefix> score query
+      └── ZADD trending:all score query
 ```
+
+The score is computed using the **old** `last_searched` timestamp (so decay reflects the gap since the previous search), and only then is the new timestamp persisted.
 
 ---
 
@@ -152,27 +133,25 @@ For each unique query in copied buffer:
 
 - 3 physical Redis nodes: `localhost:6379`, `localhost:6380`, `localhost:6381`
 - 150 virtual nodes per physical node = 450 total ring positions
-- Hash function: FNV-1a 32-bit (`hash/fnv` from Go standard library)
-- Ring stored as sorted `[]uint32` array in Go
+- Hash function: FNV-1a 32-bit (`hash/fnv` from the standard library)
+- Ring stored as a sorted `[]uint32` array
 - Lookup: binary search O(log N) via `sort.Search()`
 
-### 4.2 Virtual Node Generation
+### 4.2 Concurrency
 
-```go
-for i := 0; i < 150; i++ {
-    key := fmt.Sprintf("localhost:6379:replica%d", i)
-    h := fnv.New32a()
-    h.Write([]byte(key))
-    position := h.Sum32()
-    ring.nodes = append(ring.nodes, position)
-    ring.lookup[position] = "localhost:6379"
-}
-```
+The ring is guarded by a `sync.RWMutex`. `GetNode` is a read and is called thousands of times per second — it takes a read lock so concurrent lookups proceed without blocking each other. `AddNode` is a write and is called only a handful of times at startup — it takes the write lock. This read-heavy, write-once-at-startup access pattern is exactly what `RWMutex` is for.
 
 ### 4.3 Key Lookup with Wraparound
 
 ```go
-func (r *HashRing) GetNode(key string) string {
+func (r *HashRing) GetNode(key string) (string, error) {
+    r.mu.RLock()
+    defer r.mu.RUnlock()
+
+    if len(r.nodes) == 0 {
+        return "", errors.New("hash ring is empty")
+    }
+
     h := fnv.New32a()
     h.Write([]byte(key))
     hash := h.Sum32()
@@ -182,10 +161,10 @@ func (r *HashRing) GetNode(key string) string {
     })
 
     if idx == len(r.nodes) {
-        idx = 0  // wraparound to first node
+        idx = 0 // wraparound: no position >= hash, so the first node owns it
     }
 
-    return r.lookup[r.nodes[idx]]
+    return r.lookup[r.nodes[idx]], nil
 }
 ```
 
@@ -195,13 +174,15 @@ Standard modulo hashing `node = hash(key) % N` remaps nearly all keys when N cha
 
 ### 4.5 Node Failure Behavior
 
-When a Redis node goes down, keys owned by that node miss and fall back to PostgreSQL. Cache repopulates on next miss via cache-aside pattern. Approximately 33% of cache is affected per node failure with 3 nodes.
+When a Redis node goes down, the keys it owned are unavailable. Because Redis is the primary store, those keys are lost rather than re-fetched from a database — this is why each node runs with AOF persistence (see Section 8). On restart the node replays its append-only log. Approximately 33% of keys are affected per node failure with 3 nodes.
 
 ---
 
-## 5. Redis ZSET Structure
+## 5. Redis Data Structures
 
-Each prefix maps to a sorted set:
+### 5.1 Prefix ZSETs
+
+Each prefix maps to a sorted set keyed `prefix:<p>`:
 
 ```
 Key:    prefix:iph
@@ -210,41 +191,43 @@ Members: iphone        → score: 94823.4
          iphone charger → score: 56100.7
 ```
 
-**Write amplification:** A query of length L generates L prefix keys. "iphone" (6 chars) generates keys for "i", "ip", "iph", "ipho", "iphon", "iphone" — 6 ZADD operations. This fan-out is absorbed by batch aggregation before flush.
+**Write amplification:** a query of length L generates L prefix keys. `iphone` generates `i`, `ip`, `iph`, `ipho`, `iphon`, `iphone` — 6 ZADD operations. This fan-out is absorbed by batch aggregation before flush.
 
 **Lookup:** `ZREVRANGEBYSCORE prefix:<p> +inf -inf LIMIT 0 10` — O(log N) per prefix key.
+
+### 5.2 Trending ZSET
+
+A single `trending:all` sorted set receives every query's score on flush, serving the empty-prefix case.
+
+### 5.3 Per-Query Metadata Hash
+
+Per-query metadata lives in a Redis Hash keyed `meta:<query>` with two fields, `count` and `last_searched` (Unix seconds). A ZSET member can only carry one float score, but the decay formula needs both a cumulative count and a timestamp as separate inputs, so they live in a hash alongside the ZSET data rather than inside it.
+
+A brand-new query's first `GetMeta` returns `(0, time.Now())`, not the zero `time.Time`. The zero value would make the elapsed-hours term astronomically large and crush the decay multiplier to ~0 for a query being searched right now.
 
 ---
 
 ## 6. Recency-Aware Ranking
 
-### 6.1 Basic Version (60 marks)
+Ranking uses the strategy pattern: a `Ranker` interface with two implementations, selected at startup by `RANKING_MODE`.
 
-Sort by raw `count` descending. Historically popular queries rank first.
+### 6.1 Basic
 
-### 6.2 Enhanced Version (20 marks)
+`BasicRanker` sorts by raw `count`. Historically popular queries rank first.
 
-Exponential decay score:
+### 6.2 Decay
+
+`DecayRanker` applies exponential decay:
 
 ```
 score = count * e^(-λ * hours_since_last_searched)
 ```
 
-Where `λ = 0.01` per hour (tuned via benchmarking).
+`λ` defaults to `0.01` per hour. The `now` clock is injected so the ranker is unit-testable, and a negative elapsed time (clock skew) is clamped to zero.
 
-**Why exponential decay over linear decay:**
-Linear decay hits zero and goes negative, requiring edge case handling. Exponential decay asymptotically approaches zero — no query ever becomes completely irrelevant, which maps to reality.
+**Why exponential over linear:** linear decay hits zero and goes negative, requiring clamping. Exponential decay asymptotically approaches zero, matching how relevance fades in reality.
 
-**Why exponential decay over raw recency:**
-A query searched once yesterday should not outrank a query searched 100,000 times last week. Exponential decay weights both historical volume and recent activity.
-
-### 6.3 Preventing Permanent Over-ranking
-
-Queries popular only briefly (viral searches) accumulate a high count but decay rapidly if not searched again. λ = 0.01 means a query loses ~63% of its score after 100 hours of inactivity. After 300 hours (~12 days) of inactivity it retains less than 5% of its score.
-
-### 6.4 Cache Invalidation on Score Change
-
-Scores are updated on each batch flush. After updating PostgreSQL, the corresponding Redis ZSET keys are updated with new scores. TTL-based expiry (24 hours) handles stale keys that weren't explicitly updated.
+At `λ = 0.01`, a query loses ~63% of its score after 100 hours of inactivity and retains under 5% after ~300 hours (~12 days).
 
 ---
 
@@ -256,93 +239,66 @@ Scores are updated on each batch flush. After updating PostgreSQL, the correspon
 type BatchBuffer struct {
     mu      sync.Mutex
     current map[string]int
+    ...
 }
 ```
+
+A plain `sync.Mutex` is used (not `RWMutex`): both `Add` and `Swap` write to the map, so there is no concurrent-read benefit to gain.
 
 ### 7.2 Dual-Trigger Flush
 
 Flush fires when either condition is met:
-- Buffer reaches `BATCH_FLUSH_SIZE` items (500)
-- `BATCH_FLUSH_INTERVAL` elapses (10 seconds)
+- distinct queries reach `BATCH_FLUSH_SIZE` (500), signalled via a coalescing channel
+- `BATCH_FLUSH_INTERVAL` (10s) elapses, driven by a ticker
 
-This bounds both data loss (max 10 seconds of writes on crash) and memory growth (max 500 items in buffer).
+This bounds both data loss (max ~10s of writes on crash) and memory growth.
 
 ### 7.3 Atomic Buffer Swap
 
-```go
-func (b *BatchBuffer) Swap() map[string]int {
-    b.mu.Lock()
-    defer b.mu.Unlock()
-    old := b.current
-    b.current = make(map[string]int)
-    return old
-}
-```
-
-Lock is held for microseconds. DB writes happen on `old` entirely outside the lock. New submissions immediately go into fresh `current`.
+The lock is held only long enough to swap the live map for a fresh empty one. The swapped-out map is processed entirely outside the lock, so new submissions never block on the flush.
 
 ### 7.4 Failure Trade-offs
 
-| Scenario                        | Data Loss                                             | Mitigation                           |
-|---------------------------------|-------------------------------------------------------|--------------------------------------|
-| Crash before flush              | Up to 10 seconds of count updates                     | Dual-trigger minimizes window        |
-| Flush partially fails           | Partial PostgreSQL update rolled back via transaction | Retry on next tick                   |
-| Redis update fails during flush | Cache temporarily stale                               | Cache-aside repopulates on next miss |
+| Scenario                        | Data Loss                          | Mitigation                              |
+|---------------------------------|------------------------------------|-----------------------------------------|
+| Crash before flush              | Up to ~10s of count updates        | Dual-trigger minimizes the window       |
+| A flush errors                  | That one batch of deltas dropped   | Logged; next flush proceeds normally    |
+| Redis fan-out partially fails   | meta hash and a prefix ZSET disagree briefly | TTL-based self-heal; next flush corrects |
 
-For a typeahead system, losing a small window of count updates is acceptable — suggestions remain functional, just slightly stale.
-
----
-
-## 8. Cache Eviction Policy
-
-**Policy:** Redis `allkeys-lfu` with `lfu-decay-time` configured.
-
-**Why not pure LRU:** LRU evicts least recently accessed. A short prefix key like `prefix:i` covering thousands of queries could be evicted after a burst of unrelated queries, causing expensive PostgreSQL fallbacks.
-
-**Why not pure LFU:** LFU evicts least frequently used. High historical frequency protects stale keys. A trending query with low historical count gets evicted precisely when it's needed most.
-
-**Why LFU with decay:** Frequency counts decay over time. Old high-frequency keys gradually lose eviction resistance. Aligns with the recency-aware ranking at the application layer.
-
-**Short prefix pinning:** Prefix keys of length 1-3 are pre-warmed at startup and given extended TTL. Their blast radius on eviction is disproportionately large.
+Losing a small window of count updates is acceptable for typeahead — suggestions remain functional, just slightly stale.
 
 ---
 
-## 9. PostgreSQL Schema
+## 8. Persistence and Eviction
 
-```sql
-CREATE TABLE queries (
-    id      SERIAL PRIMARY KEY,
-    query   TEXT UNIQUE NOT NULL,
-    count   BIGINT NOT NULL DEFAULT 1,
-    last_searched_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
-);
+Because Redis is the primary store, durability is provided by Redis itself rather than a second system of record.
 
-CREATE INDEX idx_queries_prefix ON queries (query text_pattern_ops);
-CREATE INDEX idx_queries_count ON queries (count DESC);
-```
+**Persistence:** AOF with `appendfsync everysec`. On crash, at most ~1 second of writes is lost; on restart the node replays its append-only log. This bounded-loss-for-simplicity tradeoff mirrors the one already accepted for the in-memory batch buffer.
 
-`text_pattern_ops` index supports `LIKE 'prefix%'` queries efficiently.
+**Eviction:** `allkeys-lfu` with `lfu-decay-time` configured. Pure LRU would evict short, high-blast-radius prefix keys after a burst of unrelated queries. Pure LFU would let old viral queries resist eviction forever. LFU with decay lets old high-frequency keys gradually lose their eviction resistance, aligning with the application-layer recency ranking. Eviction matters more here than in a pure cache — evicting a key loses data, not just a cache entry — so short prefix keys are candidates for pre-warming and extended TTL.
 
 ---
 
-## 10. Local vs Production Differences
+## 9. Local vs Production Differences
 
-| Aspect             | Local                    | Production                     |
-|--------------------|--------------------------|--------------------------------|
-| Redis nodes        | 3 instances on localhost | 3+ instances across machines   |
-| PostgreSQL         | Single primary           | Primary + read replicas        |
-| Node failure       | Manual restart           | Automatic failover             |
-| Consistent hashing | Simulated ring           | Same ring logic, real network  |
-| Batch flush        | In-memory buffer         | Could use Redis list or Kafka  |
-| Scale              | 100k queries             | Billions of queries, Cassandra |
+Locally the full stack runs via `docker-compose.yml`: three Redis services (`redis1/2/3`) plus the app, with the loader gated behind a `seed` profile so it runs once and exits rather than on every `up`. The app reaches Redis by container DNS name (`redis1:6379,...`) rather than `localhost`.
+
+| Aspect             | Local                    | Production                       |
+|--------------------|--------------------------|----------------------------------|
+| Redis nodes        | 3 instances on localhost | 3+ instances across machines     |
+| Persistence        | AOF everysec             | AOF + replicas / managed Redis   |
+| Node failure       | Manual restart + AOF replay | Automatic failover            |
+| Consistent hashing | Simulated ring           | Same ring logic, real network    |
+| Batch flush        | In-memory buffer         | Could use a Redis stream or Kafka|
+| Scale              | 100k queries             | Billions; sharded Redis          |
 
 ---
 
-## 11. Non-Functional Targets
+## 10. Non-Functional Targets
 
-| Metric                         | Target             |
-|--------------------------------|--------------------|
-| p95 suggestion latency         | < 20ms             |
-| Cache hit rate                 | > 85%              |
-| Write reduction via batching   | > 90%              |
-| Ring key distribution variance | < 10% across nodes |
+| Metric                            | Target             |
+|-----------------------------------|--------------------|
+| p95 suggestion latency            | < 20ms             |
+| Cache hit rate                    | > 85%              |
+| Write reduction via batching      | > 90%              |
+| Ring key distribution variance    | < 10% across nodes |
