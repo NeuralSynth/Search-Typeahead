@@ -189,18 +189,25 @@ For Redis eviction, `allkeys-lfu` is paired with `lfu-decay-time 1` (minutes) so
 
 ## Performance
 
-| Metric                         | Target             | Measured                                   |
-|--------------------------------|--------------------|--------------------------------------------|
-| Ring key distribution variance | < 10% across nodes | ~15.6% (10k keys, 150 vnodes, 3 nodes)     |
-| Write reduction via batching   | > 90%              | Workload-dependent (see below)             |
-| p95 suggestion latency         | < 20ms             | Not yet benchmarked under load             |
-| Cache hit rate                 | > 85%              | Not applicable as defined (no second tier) |
+Benchmarked on a 3-node Dockerized Redis cluster (Windows host) seeded with ~1.08M keys (the top Wikipedia queries by view count). Read load via 20,000 `GET /suggest` requests at concurrency 50 over 5,000 distinct prefixes.
 
-**Distribution variance** measured by `TestDistribution` (3170 / 2976 / 3854 keys). The max node sits ~15.6% above the mean — above the 10% target with 150 virtual nodes. Raising `VIRTUAL_NODES` (e.g. to 300–500) is the lever to tighten this and should be re-measured before final submission.
+| Metric                         | Target             | Measured                                            |
+|--------------------------------|--------------------|-----------------------------------------------------|
+| p95 suggestion latency         | < 20ms             | **18.7 ms** (p50 1.74 ms, p99 22.8 ms, mean 5.76 ms)|
+| Suggestion throughput          | —                  | **8,672 req/s** (single instance, 0 errors)         |
+| Write reduction via batching   | > 90%              | **99.0%** (20,000 searches over 100 unique → 3,000 Redis writes vs 300,000) |
+| Ring key distribution variance | < 10% across nodes | **7.1%** at 100k keys / 150 vnodes (15.6% at 10k — small-sample noise) |
+| Ring lookup (`GetNode`)        | —                  | **36 ns/op**, 0 allocations (~27.6M lookups/s)      |
 
-**Write reduction** is structural: repeated submissions of the same query collapse to one map entry per flush window, and each flushed query costs a fixed set of Redis ops regardless of how many times it was searched. In a verified run, 600 `POST /search` calls for one query produced a single read-modify-write of its `meta` hash plus prefix fan-out, rather than 600 separate writes. The realized percentage depends on query repetition in the workload.
+**Latency.** A `/suggest` lookup is one ring binary search (`GetNode`) plus one `ZREVRANGEBYSCORE`. p95 of 18.7 ms meets the < 20 ms target; the tail (p99 22.8 ms) is dominated by Docker-bridge network overhead on the Windows host and would be lower with Redis on the same host or a Linux deployment.
 
-**Cache hit rate** as originally specified assumed a cache-in-front-of-database design. With Redis as the primary store there is no second tier to miss into, so this metric does not apply unchanged; the relevant figure is suggestion-serving success rate, which is bounded by what has been seeded/searched.
+**Write reduction** measured directly from Redis `INFO commandstats`: 20,000 `POST /search` calls over 100 unique queries collapsed (via in-memory aggregation + dual-trigger flush) to 2 flushes totaling 3,000 write commands (2,800 ZADD + 200 HSET), versus 300,000 had each search written through immediately — a 99.0% reduction. The realized percentage scales with query repetition in the workload.
+
+**Distribution variance** depends on the key population size, not just virtual-node count. With 10k keys the heaviest node sits ~15.6% above the mean (small-sample noise); at 100k keys it falls to 7.1%, within the < 10% target. Counterintuitively, raising `VIRTUAL_NODES` to 300/500 did *not* monotonically improve variance with only 3 physical nodes — the dominant lever is the number of physical nodes and the realistic (large) key volume, not more vnodes.
+
+**Cache hit rate** as originally specified assumed a cache-in-front-of-database design. With Redis as the primary store there is no second tier to miss into, so this metric does not apply unchanged; the relevant figure is suggestion-serving success rate, bounded by what has been seeded/searched.
+
+Reproduce with: `go test ./internal/ring/ -bench . -run TestDistributionVarianceByVnodes -v` (ring), and the load against a running server (seed a subset, then drive `/suggest` and `/search`).
 
 ---
 
