@@ -62,7 +62,8 @@ func (c *RedisCache) GetSuggestions(prefix string) ([]models.Suggestion, error) 
 }
 
 func (c *RedisCache) SetSuggestions(prefix string, suggestions []models.Suggestion, ttl time.Duration) error {
-	node, err := c.ring.GetNode(prefix)
+	key := "prefix:" + prefix
+	node, err := c.ring.GetNode(key)
 	if err != nil {
 		return err
 	}
@@ -75,10 +76,10 @@ func (c *RedisCache) SetSuggestions(prefix string, suggestions []models.Suggesti
 			Member: s.Query,
 		}
 	}
-	if err := client.ZAdd(context.Background(), "prefix:"+prefix, addSuggestions...).Err(); err != nil {
+	if err := client.ZAdd(context.Background(), key, addSuggestions...).Err(); err != nil {
 		return err
 	}
-	if err := client.Expire(context.Background(), "prefix:"+prefix, ttl).Err(); err != nil {
+	if err := client.Expire(context.Background(), key, ttl).Err(); err != nil {
 		return err
 	}
 
@@ -86,13 +87,14 @@ func (c *RedisCache) SetSuggestions(prefix string, suggestions []models.Suggesti
 }
 
 func (c *RedisCache) UpdateScore(prefix string, query string, score float64) error {
-	node, err := c.ring.GetNode(prefix)
+	key := "prefix:" + prefix
+	node, err := c.ring.GetNode(key)
 	if err != nil {
 		return err
 	}
 	client := c.clients[node]
 
-	if err := client.ZAdd(context.Background(), "prefix:"+prefix, redis.Z{
+	if err := client.ZAdd(context.Background(), key, redis.Z{
 		Score:  score,
 		Member: query,
 	}).Err(); err != nil {
@@ -156,13 +158,14 @@ func (c *RedisCache) getZSetTop(key string, limit int) ([]models.Suggestion, err
 }
 
 func (c *RedisCache) GetMeta(query string) (int, time.Time, error) {
-	node, err := c.ring.GetNode(query)
+	key := "meta:" + query
+	node, err := c.ring.GetNode(key)
 	if err != nil {
 		return 0, time.Time{}, err
 	}
 
 	client := c.clients[node]
-	result, err := client.HGetAll(context.Background(), "meta:"+query).Result()
+	result, err := client.HGetAll(context.Background(), key).Result()
 	if err != nil {
 		return 0, time.Time{}, err
 	}
@@ -184,13 +187,14 @@ func (c *RedisCache) GetMeta(query string) (int, time.Time, error) {
 }
 
 func (c *RedisCache) SetMeta(query string, count int, lastSearched time.Time) error {
-	node, err := c.ring.GetNode(query)
+	key := "meta:" + query
+	node, err := c.ring.GetNode(key)
 	if err != nil {
 		return err
 	}
 
 	client := c.clients[node]
-	if err := client.HSet(context.Background(), "meta:"+query,
+	if err := client.HSet(context.Background(), key,
 		"count", strconv.Itoa(count),
 		"last_searched", strconv.FormatInt(lastSearched.Unix(), 10),
 	).Err(); err != nil {
@@ -201,13 +205,14 @@ func (c *RedisCache) SetMeta(query string, count int, lastSearched time.Time) er
 }
 
 func (c *RedisCache) Delete(prefix string) error {
-	node, err := c.ring.GetNode(prefix)
+	key := "prefix:" + prefix
+	node, err := c.ring.GetNode(key)
 	if err != nil {
 		return err
 	}
 	client := c.clients[node]
 
-	if err := client.Del(context.Background(), "prefix:"+prefix).Err(); err != nil {
+	if err := client.Del(context.Background(), key).Err(); err != nil {
 		return err
 	}
 	return nil
