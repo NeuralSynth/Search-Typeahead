@@ -57,3 +57,60 @@ func TestWrapAround(t *testing.T) {
 		}
 	}
 }
+
+// Adding a node must only move keys *to* the new node (never reshuffle
+// between existing nodes), and should move roughly 1/N of the keyspace.
+func TestRebalanceOnAddNode(t *testing.T) {
+	const keys = 20000
+	r := ring.NewHashRing()
+	for _, n := range []string{"a:1", "b:1", "c:1"} {
+		r.AddNode(n, 150)
+	}
+
+	before := make([]string, keys)
+	for i := range before {
+		before[i], _ = r.GetNode(fmt.Sprintf("key:%d", i))
+	}
+
+	r.AddNode("d:1", 150)
+
+	moved := 0
+	for i := range before {
+		after, _ := r.GetNode(fmt.Sprintf("key:%d", i))
+		if after == before[i] {
+			continue
+		}
+		moved++
+		if after != "d:1" {
+			t.Fatalf("key:%d moved %s -> %s; only moves to the new node are allowed", i, before[i], after)
+		}
+	}
+
+	frac := float64(moved) / keys
+	t.Logf("%.1f%% of keys moved after adding a 4th node", frac*100)
+	if frac < 0.15 || frac > 0.35 {
+		t.Errorf("expected ~25%% of keys to move, got %.1f%%", frac*100)
+	}
+}
+
+func TestLookupDeterministic(t *testing.T) {
+	r := ring.NewHashRing()
+	for _, n := range []string{"a:1", "b:1", "c:1"} {
+		r.AddNode(n, 150)
+	}
+	for i := 0; i < 500; i++ {
+		k := fmt.Sprintf("q:%d", i)
+		first, _ := r.GetNode(k)
+		for j := 0; j < 3; j++ {
+			if again, _ := r.GetNode(k); again != first {
+				t.Fatalf("key %s mapped to %s then %s", k, first, again)
+			}
+		}
+	}
+}
+
+func TestEmptyRingErrors(t *testing.T) {
+	if _, err := ring.NewHashRing().GetNode("x"); err == nil {
+		t.Fatal("expected error from empty ring")
+	}
+}

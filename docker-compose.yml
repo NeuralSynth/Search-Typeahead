@@ -1,23 +1,37 @@
+x-redis: &redis
+  image: redis:7
+  command: redis-server --appendonly yes --appendfsync everysec --maxmemory-policy allkeys-lfu --lfu-decay-time 1
+  healthcheck:
+    test: ["CMD", "redis-cli", "ping"]
+    interval: 2s
+    timeout: 2s
+    retries: 15
+
+x-redis-ready: &redis-ready
+  redis1:
+    condition: service_healthy
+  redis2:
+    condition: service_healthy
+  redis3:
+    condition: service_healthy
+
 services:
   redis1:
-    image: redis:7
-    command: redis-server --appendonly yes --appendfsync everysec --maxmemory-policy allkeys-lfu --lfu-decay-time 1
+    <<: *redis
     ports:
       - "6379:6379"
     volumes:
       - redis1-data:/data
 
   redis2:
-    image: redis:7
-    command: redis-server --appendonly yes --appendfsync everysec --maxmemory-policy allkeys-lfu --lfu-decay-time 1
+    <<: *redis
     ports:
       - "6380:6379"
     volumes:
       - redis2-data:/data
 
   redis3:
-    image: redis:7
-    command: redis-server --appendonly yes --appendfsync everysec --maxmemory-policy allkeys-lfu --lfu-decay-time 1
+    <<: *redis
     ports:
       - "6381:6379"
     volumes:
@@ -30,10 +44,7 @@ services:
     environment:
       REDIS_NODES: "redis1:6379,redis2:6379,redis3:6379"
       SERVER_ADDR: ":8080"
-    depends_on:
-      - redis1
-      - redis2
-      - redis3
+    depends_on: *redis-ready
 
   loader:
     build: .
@@ -44,11 +55,8 @@ services:
     environment:
       REDIS_NODES: "redis1:6379,redis2:6379,redis3:6379"
     volumes:
-      - ./data:/data:ro
-    depends_on:
-      - redis1
-      - redis2
-      - redis3
+      - ${SEED_DIR:-./data}:/data:ro
+    depends_on: *redis-ready
 
 volumes:
   redis1-data:

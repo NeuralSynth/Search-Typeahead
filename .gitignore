@@ -6,3 +6,6 @@ data/
 
 # Raw upstream dataset dumps (large; input to scripts/preprocess.py)
 database/
+
+# IDE
+.idea/
